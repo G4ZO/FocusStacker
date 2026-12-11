@@ -40,6 +40,6 @@ exit /b 0
 
 :fail
 echo.
-echo Build did NOT finish - take a screenshot of this window and send it.
+echo Build did NOT finish - see the messages above.
 pause
 exit /b 1

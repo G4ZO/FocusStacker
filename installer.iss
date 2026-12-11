@@ -1,6 +1,6 @@
 ; Inno Setup script - builds FocusStacker-Setup.exe from the PyInstaller output in dist\FocusStacker
 #define AppName "Focus Stacker"
-#define AppVersion "1.0"
+#define AppVersion "1.0.0"
 
 [Setup]
 AppId={{6E1B7C3A-4F2D-4C59-9B7E-F0C5A1D2E3B4}
@@ -23,8 +23,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Languages]
-Name: "hebrew"; MessagesFile: "compiler:Languages\Hebrew.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "hebrew"; MessagesFile: "compiler:Languages\Hebrew.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"

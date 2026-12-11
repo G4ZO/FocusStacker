@@ -1151,7 +1151,7 @@ def main():
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(resource('icon.ico')))
     qs = QSettings('FocusStacker', 'FocusStacker')
-    i18n.set_lang(str(qs.value('lang', 'he')))
+    i18n.set_lang(str(qs.value('lang', 'en')))
     app.setLayoutDirection(RTL if i18n.LANG == 'he' else LTR)
     theme.apply(app)
     w = MainWindow(qs)

@@ -1,6 +1,6 @@
-"""Hebrew / English strings. tr('key', **kw)."""
+"""English / Hebrew interface strings. tr('key', **kw)."""
 
-LANG = 'he'
+LANG = 'en'
 
 S = {
     # engine / io

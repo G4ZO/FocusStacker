@@ -43,6 +43,6 @@ exit /b 0
 
 :fail
 echo.
-echo Installation did NOT finish. Take a screenshot of this window and send it.
+echo Installation did NOT finish. See the messages above.
 pause
 exit /b 1
