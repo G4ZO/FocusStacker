@@ -25,6 +25,7 @@ def main():
     ap.add_argument('--reference', default='middle', choices=['first', 'middle', 'last'])
     ap.add_argument('--no-align', action='store_true')
     ap.add_argument('--no-crop', action='store_true')
+    ap.add_argument('--local-align', action='store_true', help='local (non-rigid) alignment')
     ap.add_argument('--no-exposure', action='store_true')
     ap.add_argument('--cpu', action='store_true', help='no GPU')
     ap.add_argument('--scale', type=float, default=1.0)
@@ -39,7 +40,8 @@ def main():
     paths.sort()
     s = engine.Settings(methods=tuple(a.methods), radius=a.radius, smoothing=a.smoothing,
                         align=not a.no_align, reference=a.reference, crop=not a.no_crop,
-                        normalize_exposure=not a.no_exposure, use_gpu=not a.cpu, scale=a.scale)
+                        normalize_exposure=not a.no_exposure, use_gpu=not a.cpu, scale=a.scale,
+                        local_align=a.local_align)
     t0 = time.time()
 
     def prog(f, m):

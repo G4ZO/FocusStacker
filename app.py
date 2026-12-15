@@ -15,12 +15,13 @@ from PySide6.QtWidgets import (
     QGroupBox, QListWidget, QPushButton, QCheckBox, QDoubleSpinBox, QComboBox,
     QProgressBar, QPlainTextEdit, QFileDialog, QMessageBox, QSlider, QLabel,
     QGraphicsView, QGraphicsScene, QGraphicsItem, QDockWidget, QAbstractItemView, QSpinBox, QScrollArea,
-    QSplitter, QStackedWidget, QSizePolicy, QToolButton)
+    QSplitter, QStackedWidget, QSizePolicy, QToolButton, QTabBar, QStyle)
 
 import i18n
 from i18n import tr
 import engine
 import fs_io
+import stacks as stacks_mod
 import theme
 from retouch import RetouchSession
 
@@ -34,7 +35,7 @@ def resource(name):
 
 
 # settings that are remembered between runs: key -> default
-PERSIST = {'methods': 'BC', 'radius': 6.0, 'smoothing': 4.0, 'reference': 0, 'scale': 0,
+PERSIST = {'methods': 'BC', 'multi': False, 'gap': 0.0, 'local_align': False, 'radius': 6.0, 'smoothing': 4.0, 'reference': 0, 'scale': 0,
            'align': True, 'crop': True, 'exposure': True, 'gpu': True,
            'brush_size': 60, 'hardness': 40, 'opacity': 100, 'also_tiff': False, 'also_depth': False}
 
@@ -139,6 +140,15 @@ class Viewer(QGraphicsView):
         self.scene_.setSceneRect(self.item.boundingRect())
         if fit or (fit is None and new_size):
             self.fit()
+
+    def clear(self):
+        self.item.prepareGeometryChange()
+        self.item.disp = None
+        self.item.mips = {}
+        self.item.w = self.item.h = 0
+        self.item.update()
+        self._cur = None
+        self.viewport().update()
 
     def fit(self):
         if self.item.disp is not None:
@@ -303,13 +313,79 @@ class LiveWidget(QWidget):
             p._q = None
 
     def update_preview(self, d):
-        self.title.setText(tr('live_title', i=d['i'] + 1, n=d['n']))
+        lbl = d.get('stack') or ''
+        self.title.setText((lbl + '  ·  ' if lbl else '') + tr('live_title', i=d['i'] + 1, n=d['n']))
         if 'final_depth' in d:
             self.p_depth.set(d['final_depth'], tr('live_final'))
         else:
             self.p_frame.set(d.get('frame'))
             self.p_depth.set(d.get('depth'))
         self.p_comp.set(d.get('composite'))
+
+
+# ====================================================================== tab bar
+class StackTabBar(QTabBar):
+    """Tabs whose close button is a plain white × shown only while the mouse is over the tab."""
+    closeClicked = Signal(int)
+
+    def __init__(self):
+        super().__init__()
+        self.setMouseTracking(True)
+        self._hover = -1
+
+    def _side(self):
+        pos = self.style().styleHint(QStyle.StyleHint.SH_TabBar_CloseButtonPosition, None, self)
+        return QTabBar.ButtonPosition(pos)
+
+    def tabInserted(self, index):
+        super().tabInserted(index)
+        # the × sits inside a small holder with side margins, so it is not glued to the tab edge
+        holder = QWidget(self)
+        holder.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        lay = QHBoxLayout(holder)
+        lay.setContentsMargins(8, 0, 8, 0)
+        b = QToolButton(holder)
+        b.setObjectName('tabclose')
+        b.setText('×')
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setAutoRaise(True)
+        b.setFixedSize(22, 22)
+        sp = b.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        b.setSizePolicy(sp)
+        b.clicked.connect(lambda _=False, h=holder: self._clicked(h))
+        b.setVisible(False)
+        lay.addWidget(b)
+        holder.btn = b
+        holder.setFixedSize(22 + 16, 22)
+        self.setTabButton(index, self._side(), holder)
+
+    def _clicked(self, holder):
+        for i in range(self.count()):
+            if self.tabButton(i, self._side()) is holder:
+                self.closeClicked.emit(i)
+                return
+
+    def _set_hover(self, i):
+        if i == self._hover:
+            return
+        self._hover = i
+        for k in range(self.count()):
+            h = self.tabButton(k, self._side())
+            if h is not None and hasattr(h, 'btn'):
+                h.btn.setVisible(k == i)
+
+    def mouseMoveEvent(self, e):
+        self._set_hover(self.tabAt(e.position().toPoint()))
+        super().mouseMoveEvent(e)
+
+    def leaveEvent(self, e):
+        self._set_hover(-1)
+        super().leaveEvent(e)
+
+    def tabRemoved(self, index):
+        super().tabRemoved(index)
+        self._hover = -1
 
 
 # ====================================================================== worker
@@ -319,19 +395,49 @@ class Worker(QThread):
     done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, paths, settings):
+    def __init__(self, groups, settings, labels=None):
         super().__init__()
-        self.paths, self.settings = paths, settings
-        self.stacker = engine.FocusStacker(settings, lambda f, m: self.progress.emit(f, m),
-                                           lambda d: self.preview.emit(d))
+        self.groups, self.settings = groups, settings
+        self.labels = labels or [''] * len(groups)
+        self.stacker = None
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+        if self.stacker is not None:
+            self.stacker.cancel()
 
     def run(self):
-        try:
-            self.done.emit(self.stacker.run(self.paths))
-        except engine.Cancelled:
+        results, errors = [], []
+        G = len(self.groups)
+        for gi, paths in enumerate(self.groups):
+            if self._cancel:
+                break
+            label = (f'{gi + 1}/{G}  ' + self.labels[gi]) if G > 1 else ''
+
+            def prog(f, m, gi=gi, label=label):
+                self.progress.emit((gi + f) / G, (label + ' · ' if label else '') + m)
+
+            def prev(d, label=label):
+                d = dict(d)
+                d['stack'] = label
+                self.preview.emit(d)
+
+            self.stacker = engine.FocusStacker(self.settings, prog, prev)
+            try:
+                results.append(self.stacker.run(paths))
+            except engine.Cancelled:
+                break
+            except Exception as ex:
+                results.append(None)
+                errors.append(f'{label} {ex}\n\n{traceback.format_exc()}')
+        results += [None] * (G - len(results))
+        if any(r is not None for r in results):
+            self.done.emit((results, errors))
+        elif self._cancel:
             self.failed.emit(tr('cancelled'))
-        except Exception as ex:
-            self.failed.emit(f'{ex}\n\n{traceback.format_exc()}')
+        else:
+            self.failed.emit('\n'.join(errors) or tr('error'))
 
 
 # ====================================================================== main window
@@ -341,11 +447,16 @@ class MainWindow(QMainWindow):
         self.setWindowTitle('Focus Stacker')
         self.resize(1600, 950)
         self.qs = qs
+        # every tab is one focus stack: its files, its result and its retouching
+        self.tabs = [self._new_tab()]
+        self.cur_tab = 0
         self.result = None
-        self.sessions = {}          # method -> RetouchSession
+        self.sessions = {}          # method -> RetouchSession (of the current tab)
+        self._run_tabs = []
+        self._times = {}            # capture-time cache
+        self._previewing = False
         self.worker = None
         self._disp_cache = {}
-        self._dirty = False
         self._syncing = False
         self._target = None         # method being retouched
 
@@ -372,7 +483,34 @@ class MainWindow(QMainWindow):
         self.stack = QStackedWidget()
         self.stack.addWidget(self.split)
         self.stack.addWidget(self.live)
-        self.setCentralWidget(self.stack)
+        self.tabbar = StackTabBar()
+        self.tabbar.setTabsClosable(False)
+        self.tabbar.setExpanding(False)
+        self.tabbar.setDocumentMode(True)
+        self.tabbar.setElideMode(Qt.TextElideMode.ElideMiddle)
+        self.tabbar.setUsesScrollButtons(True)
+        self.tabbar.addTab('')
+        self.tabbar.currentChanged.connect(self._tab_changed)
+        self.tabbar.closeClicked.connect(self._close_tab)
+        self.btn_newtab = QToolButton()
+        self.btn_newtab.setText('+')
+        self.btn_newtab.setObjectName('newtab')
+        self.btn_newtab.clicked.connect(lambda: self._add_tab(select=True))
+        top = QWidget()
+        top.setObjectName('tabRow')
+        hl = QHBoxLayout(top)
+        hl.setContentsMargins(8, 6, 8, 0)
+        hl.setSpacing(4)
+        hl.addWidget(self.tabbar)
+        hl.addWidget(self.btn_newtab)
+        hl.addStretch(1)
+        central = QWidget()
+        vl = QVBoxLayout(central)
+        vl.setContentsMargins(0, 0, 0, 0)
+        vl.setSpacing(0)
+        vl.addWidget(top)
+        vl.addWidget(self.stack, 1)
+        self.setCentralWidget(central)
         for a in (self.viewL, self.viewR):
             a.horizontalScrollBar().valueChanged.connect(lambda _v, a=a: self.sync_views(a))
             a.verticalScrollBar().valueChanged.connect(lambda _v, a=a: self.sync_views(a))
@@ -386,6 +524,116 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._load_settings()
         self._shortcuts()
+        self._refresh_tab_titles()
+        self._update_enabled()
+
+    # ---------------------------------------------------------------- tabs
+    @property
+    def _dirty(self):
+        return bool(self.tabs and self.tabs[self.cur_tab]['dirty'])
+
+    @_dirty.setter
+    def _dirty(self, v):
+        if self.tabs:
+            self.tabs[self.cur_tab]['dirty'] = bool(v)
+
+    @staticmethod
+    def _new_tab(paths=None):
+        return {'paths': sorted(paths or [], key=lambda p: os.path.basename(p).lower()),
+                'result': None, 'sessions': {}, 'dirty': False,
+                'view': None,        # what was on screen: view, source, frame, zoom, brush mode...
+                'disp_cache': {}, 'log': '', 'progress': 0}
+
+    @staticmethod
+    def _tab_title(t):
+        if not t['paths']:
+            return tr('new_stack')
+        name = lambda p: os.path.splitext(os.path.basename(p))[0]
+        return f"{name(t['paths'][0])} – {name(t['paths'][-1])}  ({len(t['paths'])})"
+
+    def _refresh_tab_titles(self):
+        for i, t in enumerate(self.tabs):
+            self.tabbar.setTabText(i, ('✓ ' if t['result'] is not None else '') + self._tab_title(t))
+            self.tabbar.setTabToolTip(i, '\n'.join(os.path.basename(p) for p in t['paths'][:40]))
+
+    def _add_tab(self, paths=None, select=True):
+        self.tabs.append(self._new_tab(paths))
+        self.tabbar.blockSignals(True)
+        self.tabbar.addTab('')
+        self.tabbar.blockSignals(False)
+        self._refresh_tab_titles()
+        if select:
+            self.tabbar.setCurrentIndex(len(self.tabs) - 1)
+        self._update_enabled()
+
+    @staticmethod
+    def _combo_index(combo, data):
+        for k in range(combo.count()):
+            if combo.itemData(k) == data:
+                return k
+        return -1
+
+    def _save_tab_view(self):
+        """Remember how the current tab looks, to restore it when coming back."""
+        if not (0 <= self.cur_tab < len(self.tabs)):
+            return
+        t = self.tabs[self.cur_tab]
+        t['log'] = self.log.toPlainText()
+        t['progress'] = self.prog.value()
+        if t['result'] is None or self._previewing:
+            return
+        t['view'] = {'view': self._view_key(), 'source': self.cmb_source.currentData(),
+                     'frame': self.sl_frame.value(), 'transform': self.viewL.transform(),
+                     'center': self.viewL.center_scene(), 'retouch': self.cb_retouch.isChecked()}
+
+    def _tab_changed(self, i, save=True):
+        if not (0 <= i < len(self.tabs)) or self.worker is not None:
+            return
+        if save:
+            self._save_tab_view()
+        self.cb_retouch.setChecked(False)
+        self.cur_tab = i
+        t = self.tabs[i]
+        self.result, self.sessions = t['result'], t['sessions']
+        self._disp_cache = t['disp_cache']
+        self._previewing = False
+        self._show_files()
+        self.log.setPlainText(t.get('log', ''))
+        self.prog.setValue(int(t.get('progress', 0)))
+        if self.result is not None:
+            self._load_result(fit=t['view'] is None, state=t['view'])
+        else:
+            self._show_empty()
+
+    def _close_tab(self, i):
+        if self.worker is not None or not (0 <= i < len(self.tabs)):
+            return
+        t = self.tabs[i]
+        if t['dirty'] and QMessageBox.question(self, 'Focus Stacker', tr('unsaved_close_tab')) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        if t['result'] is not None:
+            t['result'].cleanup()
+        self.tabs.pop(i)
+        self.tabbar.blockSignals(True)
+        self.tabbar.removeTab(i)
+        if not self.tabs:
+            self.tabs.append(self._new_tab())
+            self.tabbar.addTab('')
+        self.tabbar.blockSignals(False)
+        self._refresh_tab_titles()
+        self.cur_tab = -1
+        self._tab_changed(min(self.tabbar.currentIndex(), len(self.tabs) - 1))
+
+    def _show_empty(self):
+        self.viewL.clear()
+        self.viewR.clear()
+        for c in (self.cmb_view, self.cmb_source):
+            c.blockSignals(True)
+            c.clear()
+            c.blockSignals(False)
+        self.lbl_frame.setText('-')
+        self.lbl_fmt.setText('')
         self._update_enabled()
 
     def _build_ui(self):
@@ -431,21 +679,23 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._apply_ui_state(state)
         self.live.retranslate()
+        self._refresh_tab_titles()
         self._update_enabled()
         self._update_headers()
 
     # ---------------------------------------------------------------- state (language switch + persistence)
     def _ui_state(self):
         st = {
-            'files': self._list_paths(),
             'methods': ''.join(m for m, c in self.cb_methods.items() if c.isChecked()),
             'radius': self.sp_radius.value(), 'smoothing': self.sp_smooth.value(),
             'reference': self.cmb_ref.currentIndex(), 'scale': self.cmb_scale.currentIndex(),
             'align': self.cb_align.isChecked(), 'crop': self.cb_crop.isChecked(),
+            'local_align': self.cb_local.isChecked(),
             'exposure': self.cb_expo.isChecked(), 'gpu': self.cb_gpu.isChecked(),
             'brush_size': self.sp_size.value(), 'hardness': self.sl_hard.value(),
             'opacity': self.sl_opac.value(), 'also_tiff': self.cb_tiff.isChecked(),
             'also_depth': self.cb_depth.isChecked(),
+            'multi': self.cb_multi.isChecked(), 'gap': self.cmb_gap.currentData() or 0.0,
             'log': self.log.toPlainText(), 'progress': self.prog.value(),
             'view': self.cmb_view.currentIndex(), 'source': self.cmb_source.currentIndex(),
             'frame': self.sl_frame.value(), 'retouch': self.cb_retouch.isChecked(),
@@ -454,8 +704,7 @@ class MainWindow(QMainWindow):
 
     def _apply_ui_state(self, st):
         self._set_controls(st)
-        self.files.clear()
-        self._add_paths(st.get('files', []), quiet=True)
+        self._show_files()
         self.log.setPlainText(st.get('log', ''))
         self.prog.setValue(int(st.get('progress', 0)))
         if self.result is not None:
@@ -473,14 +722,16 @@ class MainWindow(QMainWindow):
             self.cb_retouch.blockSignals(False)
 
     def _set_controls(self, st):
+        methods = st['methods'] if any(m in st['methods'] for m in 'ABC') else 'BC'
         for m, c in self.cb_methods.items():
-            c.setChecked(m in st['methods'])
+            c.setChecked(m in methods)
         self.sp_radius.setValue(float(st['radius']))
         self.sp_smooth.setValue(float(st['smoothing']))
         self.cmb_ref.setCurrentIndex(int(st['reference']))
         self.cmb_scale.setCurrentIndex(int(st['scale']))
         self.cb_align.setChecked(bool(st['align']))
         self.cb_crop.setChecked(bool(st['crop']))
+        self.cb_local.setChecked(bool(st.get('local_align', False)))
         self.cb_expo.setChecked(bool(st['exposure']))
         if self.cb_gpu.isEnabled():
             self.cb_gpu.setChecked(bool(st['gpu']))
@@ -489,6 +740,11 @@ class MainWindow(QMainWindow):
         self.sl_opac.setValue(int(st['opacity']))
         self.cb_tiff.setChecked(bool(st['also_tiff']))
         self.cb_depth.setChecked(bool(st['also_depth']))
+        self.cb_multi.blockSignals(True)
+        self.cb_multi.setChecked(bool(st.get('multi', False)))
+        self.cb_multi.blockSignals(False)
+        gi = self.cmb_gap.findData(float(round(float(st.get('gap', 0.0)))))
+        self.cmb_gap.setCurrentIndex(max(gi, 0))
 
     def _qget(self, key, default):
         v = self.qs.value('opt/' + key, default)
@@ -520,13 +776,29 @@ class MainWindow(QMainWindow):
         self.files.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.files.itemClicked.connect(self._file_clicked)
         gv.addWidget(self.files)
+        sc_del = QShortcut(QKeySequence(Qt.Key.Key_Delete), self.files)
+        sc_del.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc_del.activated.connect(self.remove_files)
+        self.cb_multi = QCheckBox(tr('multi_stacks'))
+        self.cb_multi.toggled.connect(self._multi_toggled)
+        gv.addWidget(self.cb_multi)
+        gw = QWidget(); gl = QHBoxLayout(gw); gl.setContentsMargins(0, 0, 0, 0)
+        gl.addWidget(QLabel(tr('gap')))
+        self.cmb_gap = QComboBox()
+        self.cmb_gap.addItem(tr('auto'), 0.0)
+        for sec in range(1, 16):
+            self.cmb_gap.addItem(f'{sec}{tr("sec")}', float(sec))
+        self.cmb_gap.setMaxVisibleItems(16)
+        self.cmb_gap.activated.connect(lambda _: self._save_settings(('gap',)))
+        gl.addWidget(self.cmb_gap, 1)
+        gv.addWidget(gw)
         hint = QLabel(tr('files_hint'))
         hint.setObjectName('hint')
         hint.setWordWrap(True)
         gv.addWidget(hint)
         hb = QHBoxLayout()
         for text, fn in ((tr('add'), self.add_files), (tr('remove'), self.remove_files),
-                         (tr('clear'), self.files.clear)):
+                         (tr('clear'), self.clear_files)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             hb.addWidget(b)
@@ -558,23 +830,31 @@ class MainWindow(QMainWindow):
             self.cmb_scale.addItem(tr(k), s)
         f.addRow(tr('proc_size'), self.cmb_scale)
         self.cb_align = QCheckBox(tr('align')); self.cb_align.setChecked(True)
+        self.cb_local = QCheckBox(tr('local_align_cb'))
+        self.cb_local.setToolTip(tr('local_align_tip'))
         self.cb_crop = QCheckBox(tr('crop')); self.cb_crop.setChecked(True)
         self.cb_expo = QCheckBox(tr('expo_cb')); self.cb_expo.setChecked(True)
         self.cb_gpu = QCheckBox(tr('gpu')); self.cb_gpu.setChecked(cv2.ocl.haveOpenCL())
         self.cb_gpu.setEnabled(cv2.ocl.haveOpenCL())
-        for c in (self.cb_align, self.cb_crop, self.cb_expo, self.cb_gpu):
+        for c in (self.cb_align, self.cb_local, self.cb_crop, self.cb_expo, self.cb_gpu):
             f.addRow(c)
         v.addWidget(g)
 
         hb = QHBoxLayout()
         self.btn_run = QPushButton(tr('run'))
         self.btn_run.setObjectName('primary')
-        self.btn_run.clicked.connect(self.run_stack)
+        self.btn_run.clicked.connect(lambda: self.run_stack())
         self.btn_cancel = QPushButton(tr('cancel'))
         self.btn_cancel.clicked.connect(self.cancel_run)
         hb.addWidget(self.btn_run); hb.addWidget(self.btn_cancel)
         v.addLayout(hb)
+        self.btn_run_all = QPushButton(tr('run_all'))
+        self.btn_run_all.clicked.connect(lambda: self.run_stack(all_tabs=True))
+        v.addWidget(self.btn_run_all)
         self.prog = QProgressBar()
+        self.prog.setTextVisible(True)
+        self.prog.setFormat('%p%')
+        self.prog.setAlignment(Qt.AlignmentFlag.AlignCenter)
         v.addWidget(self.prog)
         self.log = QPlainTextEdit(); self.log.setReadOnly(True); self.log.setMaximumHeight(140)
         v.addWidget(self.log)
@@ -654,6 +934,9 @@ class MainWindow(QMainWindow):
         self.btn_export.setObjectName('primary')
         self.btn_export.clicked.connect(self.export)
         gv.addWidget(self.btn_export)
+        self.btn_export_all = QPushButton(tr('export_all'))
+        self.btn_export_all.clicked.connect(self.export_all)
+        gv.addWidget(self.btn_export_all)
         v.addWidget(g)
         v.addStretch(1)
         self._dock(tr('result_dock'), w, Qt.DockWidgetArea.LeftDockWidgetArea)
@@ -678,12 +961,18 @@ class MainWindow(QMainWindow):
         self.btn_run.setEnabled(not running)
         self.btn_cancel.setEnabled(running)
         for wdg in (self.cmb_view, self.sl_frame, self.cb_retouch, self.cmb_source,
-                    self.btn_export, self.btn_undo, self.btn_redo):
+                    self.btn_export, self.btn_undo, self.btn_redo, self.btn_export_all):
             wdg.setEnabled(has and not running)
+        self.tabbar.setEnabled(not running)
+        self.btn_newtab.setEnabled(not running)
+        self.btn_run_all.setVisible(len(self.tabs) > 1)
+        self.btn_run_all.setEnabled(not running)
+        self.btn_export_all.setVisible(sum(t['result'] is not None for t in self.tabs) > 1)
+        self.cmb_gap.setEnabled(self.cb_multi.isChecked())
 
     # ---------------------------------------------------------------- files
     def _list_paths(self):
-        return [self.files.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.files.count())]
+        return list(self.tabs[self.cur_tab]['paths']) if self.tabs else []
 
     def add_files(self):
         start = self.qs.value('last_dir', os.path.expanduser('~'))
@@ -696,25 +985,86 @@ class MainWindow(QMainWindow):
             return
         if not quiet:
             self.qs.setValue('last_dir', os.path.dirname(paths[0]))
-        allp = sorted(set(self._list_paths()) | set(paths), key=lambda p: os.path.basename(p).lower())
+        allp = set(self._list_paths()) | set(paths)
+        if self.cb_multi.isChecked():
+            self._split_into_tabs(allp)
+        else:
+            self._set_tab_paths(allp)
+
+    def _set_tab_paths(self, paths):
+        t = self.tabs[self.cur_tab]
+        t['paths'] = sorted(paths, key=lambda p: os.path.basename(p).lower())
+        self._show_files()
+        self._refresh_tab_titles()
+        self.status.showMessage(tr('n_files', n=len(t['paths'])))
+
+    def _split_into_tabs(self, paths):
+        """The current tab keeps the first stack; every other stack gets its own tab."""
+        paths = list(paths)
+        if not paths:
+            self._set_tab_paths([])
+            return
+        for p in paths:
+            if p not in self._times:
+                self._times[p] = stacks_mod.capture_time(p)
+        groups = stacks_mod.split_stacks(paths, self.cmb_gap.currentData() or 0.0, self._times)
+        self._set_tab_paths(groups[0])
+        for g in groups[1:]:
+            self._add_tab(g, select=False)
+        self.status.showMessage(tr('n_stacks', n=len(groups), f=len(paths)))
+        self._update_enabled()
+
+    def _multi_toggled(self, on):
+        self._save_settings(('multi',))
+        self._update_enabled()
+        if on and len(self._list_paths()) > 1:
+            self._split_into_tabs(self._list_paths())
+
+    def _show_files(self):
+        """The file list shows only the files of the current tab."""
         self.files.clear()
-        for p in allp:
+        for p in self._list_paths():
             self.files.addItem(os.path.basename(p))
             self.files.item(self.files.count() - 1).setData(Qt.ItemDataRole.UserRole, p)
-        self.status.showMessage(tr('n_files', n=len(allp)))
 
     def remove_files(self):
-        for it in self.files.selectedItems():
-            self.files.takeItem(self.files.row(it))
+        sel = {it.data(Qt.ItemDataRole.UserRole) for it in self.files.selectedItems()}
+        if sel:
+            self._set_tab_paths([p for p in self._list_paths() if p not in sel])
+
+    def clear_files(self):
+        self._set_tab_paths([])
 
     def _file_clicked(self, item):
-        """Choosing a file in the list makes it the brush source."""
-        if self.result is None:
-            return
+        """Before a run: preview the file. After a run: show it / use it as the brush source."""
         p = item.data(Qt.ItemDataRole.UserRole)
-        if p in self.result.source_paths:
+        if self.result is not None and p in self.result.source_paths:
             self.cmb_source.setCurrentIndex(0)
             self.sl_frame.setValue(self.result.source_paths.index(p))
+            if not self.cb_retouch.isChecked():
+                for k in range(self.cmb_view.count()):
+                    if (self.cmb_view.itemData(k) or (None,))[0] == 'frame':
+                        self.cmb_view.setCurrentIndex(k)
+                        break
+            return
+        self._preview_file(p)
+
+    def _preview_file(self, p):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            a, lin = fs_io.load_image(p, half_size=True)
+            disp = fs_io.to_display8(a, lin)
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, tr('error'), str(ex))
+            return
+        QApplication.restoreOverrideCursor()
+        if self.cb_retouch.isChecked():
+            self.cb_retouch.setChecked(False)
+        self._previewing = True
+        self.viewL.set_image(disp, fit=True)
+        self.viewL.viewport().update()
+        self.status.showMessage(tr('previewing', f=os.path.basename(p)))
 
     def _highlight_file(self, i):
         if self.result is None:
@@ -749,31 +1099,43 @@ class MainWindow(QMainWindow):
                                smoothing=self.sp_smooth.value(), align=self.cb_align.isChecked(),
                                reference=self.cmb_ref.currentData(), crop=self.cb_crop.isChecked(),
                                normalize_exposure=self.cb_expo.isChecked(),
-                               use_gpu=self.cb_gpu.isChecked(), scale=self.cmb_scale.currentData())
+                               use_gpu=self.cb_gpu.isChecked(), scale=self.cmb_scale.currentData(),
+                               local_align=self.cb_local.isChecked())
 
-    def run_stack(self):
-        paths = self._list_paths()
-        if len(paths) < 2:
+    def run_stack(self, all_tabs=False):
+        jobs = [t for t in (self.tabs if all_tabs else [self.tabs[self.cur_tab]]) if len(t['paths']) >= 2]
+        if not jobs:
             QMessageBox.information(self, 'Focus Stacker', tr('need2_msg'))
             return
-        if self._dirty and QMessageBox.question(self, 'Focus Stacker', tr('unsaved_run')) != QMessageBox.StandardButton.Yes:
+        if any(t['dirty'] for t in jobs) and \
+                QMessageBox.question(self, 'Focus Stacker', tr('unsaved_run')) != QMessageBox.StandardButton.Yes:
             return
         self.cb_retouch.setChecked(False)
-        self._clear_result()
+        self._save_tab_view()
+        for t in jobs:
+            if t['result'] is not None:
+                t['result'].cleanup()
+            t['result'], t['sessions'], t['dirty'] = None, {}, False
+            t['view'], t['disp_cache'] = None, {}
+        self.result, self.sessions = self.tabs[self.cur_tab]['result'], self.tabs[self.cur_tab]['sessions']
+        self._disp_cache = self.tabs[self.cur_tab]['disp_cache']
         self.log.clear()
         self.live.reset()
         self.stack.setCurrentIndex(1)
-        self.worker = Worker(paths, self._settings())
+        self._run_tabs = jobs
+        labels = [self._tab_title(t) if len(jobs) > 1 else '' for t in jobs]
+        self.worker = Worker([t['paths'] for t in jobs], self._settings(), labels)
         self.worker.progress.connect(self._on_progress)
         self.worker.preview.connect(self.live.update_preview)
         self.worker.done.connect(self._on_done)
         self.worker.failed.connect(self._on_failed)
         self.worker.start()
+        self._refresh_tab_titles()
         self._update_enabled()
 
     def cancel_run(self):
         if self.worker:
-            self.worker.stacker.cancel()
+            self.worker.cancel()
 
     def _on_progress(self, f, msg):
         self.prog.setValue(int(f * 100))
@@ -781,31 +1143,74 @@ class MainWindow(QMainWindow):
 
     def _on_failed(self, msg):
         self.worker = None
+        self._run_tabs = []
         self.stack.setCurrentIndex(0)
+        self._refresh_tab_titles()
         self._update_enabled()
         self.prog.setValue(0)
         self.log.appendPlainText(msg)
         if msg != tr('cancelled'):
             QMessageBox.warning(self, tr('error'), msg.split('\n\n')[0])
 
-    def _on_done(self, res):
+    def _on_done(self, payload):
+        results, errors = payload
         self.worker = None
-        self.result = res
         self.stack.setCurrentIndex(0)
-        for line in res.log:
-            self.log.appendPlainText(line)
+        for t, r in zip(self._run_tabs, results):
+            if r is None:
+                continue
+            t['result'], t['sessions'], t['dirty'] = r, {}, False
+            t['view'], t['disp_cache'] = None, {}
+            if len(self._run_tabs) > 1:
+                self.log.appendPlainText('— ' + self._tab_title(t))
+            for line in r.log:
+                self.log.appendPlainText(line)
+        for e in errors:
+            self.log.appendPlainText(e)
+        cur = self.tabs[self.cur_tab]
+        target = self.cur_tab if cur in self._run_tabs else self.tabs.index(self._run_tabs[0])
+        self._run_tabs = []
+        self._refresh_tab_titles()
+        self._update_enabled()
+        self.prog.setValue(100)
+        self.status.showMessage(tr('ready'))
+        log = self.log.toPlainText()
+        for t in self.tabs:
+            if t['result'] is not None and not t.get('log'):
+                t['log'] = log
+        self.tabs[target]['log'] = log
+        if target == self.cur_tab:
+            self._tab_changed(target, save=False)
+        else:
+            self.tabbar.blockSignals(True)
+            self.tabbar.setCurrentIndex(target)
+            self.tabbar.blockSignals(False)
+            self._tab_changed(target, save=False)
+        if errors:
+            QMessageBox.warning(self, tr('error'), tr('stack_errors'))
+
+    def _load_result(self, fit=False, state=None):
+        res = self.result
         n = len(res.frames)
         self.sl_frame.blockSignals(True)
         self.sl_frame.setMaximum(n - 1)
-        self.sl_frame.setValue(n // 2)
+        self.sl_frame.setValue(min(state['frame'], n - 1) if state else n // 2)
         self.sl_frame.blockSignals(False)
         self._frame_changed(self.sl_frame.value(), refresh=False)
         self._fill_result_widgets(res)
         self._update_enabled()
-        self.cmb_view.setCurrentIndex(0)
-        self.refresh_view(fit=True)
-        self.prog.setValue(100)
-        self.status.showMessage(tr('ready'))
+        for combo, key in ((self.cmb_view, 'view'), (self.cmb_source, 'source')):
+            k = self._combo_index(combo, state[key]) if state else 0
+            combo.blockSignals(True)
+            combo.setCurrentIndex(max(k, 0))
+            combo.blockSignals(False)
+        self.refresh_view(fit=fit)
+        if state:
+            view = (state['transform'], state['center'])
+            self._restore_view(view)
+            QTimer.singleShot(0, lambda: self._restore_view(view))
+            if state.get('retouch') and self._view_key()[0] == 'result':
+                self.cb_retouch.setChecked(True)
 
     def _fill_result_widgets(self, res):
         n = len(res.frames)
@@ -828,12 +1233,14 @@ class MainWindow(QMainWindow):
         self.lbl_fmt.setText(tr('format', f=tr('fmt_' + res.source_kind)))
 
     def _clear_result(self):
-        if self.result is not None:
-            self.result.cleanup()
+        """Removes all results (used when closing the program)."""
+        for t in self.tabs:
+            if t['result'] is not None:
+                t['result'].cleanup()
+            t['result'], t['sessions'], t['dirty'] = None, {}, False
         self.result = None
-        self.sessions.clear()
+        self.sessions = {}
         self._disp_cache.clear()
-        self._dirty = False
 
     # ---------------------------------------------------------------- display helpers
     def _view_key(self):
@@ -870,6 +1277,7 @@ class MainWindow(QMainWindow):
         """Left (main) view."""
         if self.result is None:
             return
+        self._previewing = False
         kind, val = self._view_key()
         if kind == 'depth':
             disp = fs_io.colorize_depth(self.result.depth, len(self.result.frames))
@@ -962,7 +1370,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- cursor
     def mouse_at(self, view, sp):
-        if self.result is None:
+        if self.result is None or (self._previewing and not self.retouch_active()):
             return
         x, y = sp.x(), sp.y()
         r = self.brush_radius()
@@ -970,7 +1378,7 @@ class MainWindow(QMainWindow):
         h, w = self.result.depth.shape
         xi, yi = int(x), int(y)
         text = ''
-        if 0 <= xi < w and 0 <= yi < h and self._view_key()[0] in ('result', 'depth'):
+        if 0 <= xi < w and 0 <= yi < h and not self._previewing and self._view_key()[0] in ('result', 'depth'):
             f = int(round(float(self.result.depth[yi, xi]))) + 1
             text = f'#{f}'
             self.status.showMessage(tr('pixel_info', x=xi, y=yi, f=f))
@@ -1105,9 +1513,8 @@ class MainWindow(QMainWindow):
             return
         r = self.result
         ext = {'raw': '.dng', 'jpeg': '.jpg', 'tiff': '.tif', 'png': '.png'}[r.source_kind]
-        base = os.path.splitext(os.path.basename(r.source_paths[0]))[0]
         start = os.path.join(str(self.qs.value('export_dir', os.path.dirname(r.source_paths[0]))),
-                             f'{base}_stack_{val}{ext}')
+                             self._export_name(r, val) + ext)
         path, _ = QFileDialog.getSaveFileName(self, tr('export'), start, f'*{ext}')
         if not path:
             return
@@ -1129,12 +1536,52 @@ class MainWindow(QMainWindow):
         self.log.appendPlainText(tr('saved') + '\n' + '\n'.join(written))
         self.status.showMessage(tr('saved') + ' ' + os.path.basename(written[0]))
 
+    @staticmethod
+    def _export_name(res, m):
+        """e.g. DSC00001-DSC00019_19img_D"""
+        name = lambda p: os.path.splitext(os.path.basename(p))[0]
+        sp = res.source_paths
+        return f'{name(sp[0])}-{name(sp[-1])}_{len(sp)}img_{m}'
+
+    def export_all(self):
+        done_tabs = [t for t in self.tabs if t['result'] is not None]
+        if not done_tabs:
+            return
+        folder = QFileDialog.getExistingDirectory(self, tr('export_all_title'),
+                                                  str(self.qs.value('export_dir', os.path.expanduser('~'))))
+        if not folder:
+            return
+        self.qs.setValue('export_dir', folder)
+        want = self._view_key()[1] if self._view_key()[0] == 'result' else 'C'
+        written = []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for stk in done_tabs:
+                r = stk['result']
+                m = want if want in r.results else sorted(r.results)[0]
+                img = stk['sessions'][m].img if m in stk['sessions'] else r.results[m]
+                base = os.path.join(folder, self._export_name(r, m))
+                written += fs_io.export_result(img, r.is_linear, r.source_kind, base, r.reference_path,
+                                               also_tiff=self.cb_tiff.isChecked())
+                if self.cb_depth.isChecked():
+                    fs_io.write_depth_map(base + '_depth.png', r.depth, len(r.frames))
+                    written.append(base + '_depth.png')
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, tr('export_error'), str(ex))
+            return
+        QApplication.restoreOverrideCursor()
+        for t in done_tabs:
+            t['dirty'] = False
+        self.log.appendPlainText(tr('saved') + '\n' + '\n'.join(written))
+        self.status.showMessage(tr('saved') + ' ' + str(len(written)))
+
     def closeEvent(self, e):
-        if self._dirty and QMessageBox.question(self, 'Focus Stacker', tr('unsaved_exit')) != QMessageBox.StandardButton.Yes:
+        if any(t['dirty'] for t in self.tabs) and QMessageBox.question(self, 'Focus Stacker', tr('unsaved_exit')) != QMessageBox.StandardButton.Yes:
             e.ignore()
             return
         if self.worker:
-            self.worker.stacker.cancel()
+            self.worker.cancel()
             self.worker.wait(5000)
         self._save_settings()
         self._clear_result()

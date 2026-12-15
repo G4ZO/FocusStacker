@@ -133,14 +133,16 @@ QSlider::handle:horizontal:hover {{ background: #FFF3C4; }}
 QProgressBar {{
     background: {FIELD};
     border: none;
-    border-radius: 5px;
-    height: 10px;
-    max-height: 10px;
+    border-radius: 9px;
+    min-height: 18px;
+    max-height: 18px;
     text-align: center;
-    color: transparent;
+    color: {TEXT};
+    font-weight: 700;
+    font-size: 9pt;
 }}
 QProgressBar::chunk {{
-    border-radius: 5px;
+    border-radius: 9px;
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {ACCENT}, stop:1 #FF8A00);
 }}
 
@@ -151,6 +153,48 @@ QScrollBar::handle:hover {{ background: #4A4F5A; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 
+QWidget#tabRow {{ background: {BG}; }}
+QTabBar {{ background: transparent; }}
+QTabBar::tab {{
+    background: {PANEL};
+    color: {MUTED};
+    border: 1px solid {BORDER};
+    border-bottom: none;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+    padding: 7px 12px;
+    margin-right: 3px;
+    min-width: 110px;
+    max-width: 280px;
+}}
+QTabBar::tab:hover:!selected {{ background: #2A2D33; color: {TEXT}; }}
+QTabBar::tab:selected {{
+    background: {CARD};
+    color: {TEXT};
+    border-top: 2px solid {ACCENT};
+    font-weight: 600;
+}}
+QTabBar::tab:disabled {{ color: #5E646E; }}
+QToolButton#tabclose {{
+    background: transparent;
+    border: none;
+    color: #FFFFFF;
+    font-size: 15pt;
+    font-weight: 400;
+    padding: 0 0 2px 0;
+}}
+QToolButton#tabclose:hover {{ color: #FFFFFF; background: transparent; }}
+QToolButton#tabclose:pressed {{ color: {MUTED}; }}
+QToolButton#newtab {{
+    background: transparent;
+    border: none;
+    border-radius: 8px;
+    color: {MUTED};
+    font-size: 15pt;
+    font-weight: 700;
+    min-width: 30px; min-height: 28px;
+}}
+QToolButton#newtab:hover {{ background: {FIELD}; color: {ACCENT}; }}
 QSplitter::handle {{ background: {BORDER}; }}
 QSplitter::handle:horizontal {{ width: 2px; }}
 QToolButton#step {{

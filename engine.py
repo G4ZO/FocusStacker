@@ -51,6 +51,7 @@ class Settings:
     weight_power: float = 4.0    # method A
     pyramid_levels: int = 0      # 0 = automatic
     cache_dir: str = ''          # '' = temporary folder
+    local_align: bool = False    # residual non-rigid alignment (optical flow) after the global one
 
 
 @dataclass
@@ -123,6 +124,63 @@ def _ecc(template, inp):
     if prev is not None and prev != 1.0:
         w[:, 2] *= 1.0 / prev
     return w, ok
+
+
+DEAD_ZONE = 0.15   # px at proc size
+
+
+def _local_fields(warped_small, valid, ref, gains, q=4):
+    """Smooth residual displacement fields D_i (at 1/q of proc size) such that
+    ref(x) ≈ frame_i(x + D_i(x)) after the global alignment.
+
+    Neighbouring frames are compared (they look alike: focus changes little),
+    and the fields are chained outward from the reference frame. The flow is
+    heavily smoothed: it is meant for slow, large-scale deformation (uneven
+    breathing, a slightly moving subject), not for per-hair detail."""
+    n = len(warped_small)
+    h, w = warped_small[0].shape
+    hq, wq = max(h // q, 8), max(w // q, 8)
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    sigma = max(w, h) / 30.0
+    limit = max(w, h) * 0.02
+    dead = DEAD_ZONE
+    vmask = cv2.erode(valid.astype(np.uint8), np.ones((9, 9), np.uint8)).astype(np.float32)
+    vm_blur = cv2.GaussianBlur(vmask, (0, 0), sigma) + 1e-6
+
+    def u8(i):
+        g = np.clip(warped_small[i], 0, 1) * (gains[i] ** (1 / 2.2))
+        return np.clip(g * 255, 0, 255).astype(np.uint8)
+
+    def pair_flow(a, b):
+        f = dis.calc(u8(a), u8(b), None)
+        # smooth only inside the valid area (normalized convolution), then clamp
+        f = cv2.GaussianBlur(f * vmask[..., None], (0, 0), sigma) / vm_blur[..., None]
+        mag = np.linalg.norm(f, axis=2, keepdims=True)
+        # soft dead-zone: sub-threshold motion is measurement noise, and noise would add up
+        # along the chain of frames; only real deformation gets through
+        f = f * np.clip(1.0 - dead / (mag + 1e-6), 0, 1)
+        f = f * np.minimum(1.0, limit / (mag + 1e-6))
+        return f.astype(np.float32)
+
+    gy, gx = np.mgrid[0:h, 0:w].astype(np.float32)
+    D = [None] * n
+    zero = np.zeros((h, w, 2), np.float32)
+    D[ref] = zero
+    for direction in (1, -1):
+        prev = ref
+        acc = zero
+        k = ref + direction
+        while 0 <= k < n:
+            f = pair_flow(prev, k)        # prev(x) ≈ k(x + f(x))
+            # D_k(x) = D_prev(x) + f(x + D_prev(x))
+            fx = cv2.remap(f[..., 0], gx + acc[..., 0], gy + acc[..., 1], cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_REPLICATE)
+            fy = cv2.remap(f[..., 1], gx + acc[..., 0], gy + acc[..., 1], cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_REPLICATE)
+            acc = acc + np.dstack([fx, fy])
+            D[k] = acc
+            prev, k = k, k + direction
+    return [cv2.resize(d, (wq, hq), interpolation=cv2.INTER_AREA) for d in D]
 
 
 def _to3(m):
@@ -216,6 +274,9 @@ class FocusStacker:
         dev = _Dev(s.use_gpu)
         log = [tr('device', d=dev.name), tr('n_images', n=n, k=kind)]
         ref = {'first': 0, 'last': n - 1}.get(s.reference, n // 2)
+        want = set(s.methods) & {'A', 'B', 'C'} or {'B'}
+        s = Settings(**{**s.__dict__, 'methods': tuple(sorted(want))})
+        self.s = s
 
         # ---------------- pass 1: alignment on small images
         smalls, means = [], []
@@ -266,7 +327,14 @@ class FocusStacker:
                 gains[i] = np.clip(lin[ref] / max(lin[i], 1e-9), 0.7, 1.4)
             if np.abs(gains - 1).max() > 0.02:
                 log.append(tr('expo', a=gains.min(), b=gains.max()))
+        fields = None
+        if s.local_align and s.align and n > 2:
+            self._tick(0.34, tr('local_align'))
+            fields = _local_fields(warped_small, valid, ref, gains)
+            mx = max(float(np.abs(f).max()) for f in fields)
+            log.append(tr('local_align_log', px=mx))
         del smalls, warped_small
+        grid = None
 
         # ---------------- pass 2: full-size warp, cache, focus energy, A & C
         cache = s.cache_dir or tempfile.mkdtemp(prefix='focusstack_')
@@ -275,6 +343,8 @@ class FocusStacker:
         best = idx = None
         accA = accAw = None
         pyr_fused = pyr_best = pyr_base = None
+        pyr_min = pyr_max = None
+        n_avg = 0
         e_norm = None
         out_w = out_h = None
         levels = 0
@@ -302,6 +372,18 @@ class FocusStacker:
             warped = cv2.warpAffine(src, M[:2].astype(np.float32), (out_w, out_h),
                                     flags=interp | cv2.WARP_INVERSE_MAP,
                                     borderMode=cv2.BORDER_REFLECT)
+            if fields is not None and i != ref:
+                # residual field: proc coords -> output pixels
+                fpx = cv2.resize(fields[i], (proc_w, proc_h), interpolation=cv2.INTER_LINEAR)
+                fpx = fpx[y0:y1, x0:x1]
+                fpx = cv2.resize(fpx, (out_w, out_h), interpolation=cv2.INTER_LINEAR) * float(sx * so)
+                if grid is None:
+                    gy_, gx_ = np.mgrid[0:out_h, 0:out_w].astype(np.float32)
+                    grid = (gx_, gy_)
+                mx_ = dev.up(grid[0] + fpx[..., 0])
+                my_ = dev.up(grid[1] + fpx[..., 1])
+                warped = cv2.remap(warped, mx_, my_, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+                del fpx, mx_, my_
             if gains[i] != 1.0:
                 gi = float(gains[i] if linear else gains[i] ** (1 / 2.2))
                 warped = cv2.multiply(warped, (gi, gi, gi, 0))
@@ -340,7 +422,16 @@ class FocusStacker:
                     sizes = [(out_w, out_h)]
                     for _ in range(levels):
                         sizes.append(((sizes[-1][0] + 1) // 2, (sizes[-1][1] + 1) // 2))
-                gauss = [img_f]
+                # Work in a perceptual (gamma) space: in linear RAW data the shadows
+                # are tiny numbers, and detail from bright neighbours drives them
+                # below zero -> pure black.
+                img_c = cv2.pow(cv2.max(img_f, 0.0), 1 / 2.2) if linear else img_f
+                # per-pixel range of the whole stack: the result is kept inside it
+                if pyr_min is None:
+                    pyr_min, pyr_max = img_c, img_c
+                else:
+                    pyr_min, pyr_max = cv2.min(pyr_min, img_c), cv2.max(pyr_max, img_c)
+                gauss = [img_c]
                 for k in range(levels):
                     gauss.append(cv2.pyrDown(gauss[-1], dstsize=sizes[k + 1]))
                 laps = []
@@ -348,12 +439,18 @@ class FocusStacker:
                     up = cv2.pyrUp(gauss[k + 1], dstsize=sizes[k])
                     laps.append(cv2.subtract(gauss[k], up))
                 base = gauss[-1]
+                # the coarsest levels describe brightness, not sharpness: they are
+                # averaged instead of "pick the strongest" (that is what added contrast)
+                n_avg = 2 if levels >= 4 else (1 if levels >= 2 else 0)
                 if pyr_fused is None:
                     pyr_fused = laps
                     pyr_best = [cv2.GaussianBlur(cv2.cvtColor(cv2.absdiff(L, 0.0), cv2.COLOR_RGB2GRAY), (0, 0), 1.0) for L in laps]
                     pyr_base = base
                 else:
                     for k, L in enumerate(laps):
+                        if k >= levels - n_avg:
+                            pyr_fused[k] = cv2.add(pyr_fused[k], L)
+                            continue
                         en = cv2.GaussianBlur(cv2.cvtColor(cv2.absdiff(L, 0.0), cv2.COLOR_RGB2GRAY), (0, 0), 1.0)
                         m = cv2.compare(en, pyr_best[k], cv2.CMP_GT)
                         cv2.copyTo(L, m, pyr_fused[k])
@@ -368,11 +465,17 @@ class FocusStacker:
             results['A'] = self._to16(dev.down(resA))
             del accA, accAw
         if 'C' in s.methods:
-            img = cv2.multiply(pyr_base, (1.0 / n,) * 3 + (0,))
+            inv_n = (1.0 / n,) * 3 + (0,)
+            img = cv2.multiply(pyr_base, inv_n)
             for k in range(levels - 1, -1, -1):
-                img = cv2.add(cv2.pyrUp(img, dstsize=sizes[k]), pyr_fused[k])
+                L = cv2.multiply(pyr_fused[k], inv_n) if k >= levels - n_avg else pyr_fused[k]
+                img = cv2.add(cv2.pyrUp(img, dstsize=sizes[k]), L)
+            # no value darker/brighter than what the frames themselves have at that pixel
+            img = cv2.min(cv2.max(img, pyr_min), pyr_max)
+            if linear:
+                img = cv2.pow(cv2.max(img, 0.0), 2.2)
             results['C'] = self._to16(dev.down(img))
-            del pyr_fused, pyr_best, pyr_base
+            del pyr_fused, pyr_best, pyr_base, pyr_min, pyr_max
 
         # ---------------- depth map
         self._tick(0.86, tr('depth_calc'))

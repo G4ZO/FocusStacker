@@ -18,16 +18,22 @@ The installer is not digitally signed. Windows SmartScreen may warn about it: cl
 **Building the installer (EXE):** run `build_installer.bat`. It builds `dist\FocusStacker\FocusStacker.exe` and then the installer `Output\FocusStacker-Setup.exe` with Inno Setup (if Inno Setup isn't installed, the script installs it with winget). An EXE you build yourself isn't digitally signed, so Smart App Control blocks it on computers where it is on. To run it there, sign it with a code-signing certificate.
 
 ## Usage
-1. **Add images:** drag files or a folder onto the window, or click "Add…". Supported: RAW (Sony ARW, as well as NEF, CR2/CR3, RAF, DNG and more), JPEG, TIFF and PNG. All images in a stack must be the same type.
-2. **Choose methods** and click **Run**. A live preview is shown while it runs: the current image with its sharpest areas highlighted in green, the depth map as it is built, and the stack so far. Start with "Processing size 25%" to test settings quickly, then run at 100%.
-3. **Compare** the results, the depth map and the source images with the "Show" box.
-4. **Retouch manually:** turn on "Brush mode" (key B). The view splits in two: the stack you're editing on the left, and the source image for the brush on the right. Zoom, panning and the brush circle are synced between both sides, and you can paint on either one.
+1. **Tabs:** each tab at the top is a separate focus stack with its own files, result and retouches. **+** opens an empty tab, and ✓ marks a tab that has already been processed.
+   - The file list shows only the current tab's files. Click a file to view it. **Remove** (or Delete) takes a file off the list; the file itself is not deleted.
+   - **Multiple focus stacks:** when this option is on, files are split into tabs by capture time (from EXIF). The gap between stacks is set automatically, or you can choose 1 to 15 seconds.
+   - Each tab remembers its own state: the view, the source image, the zoom and brush mode. The × for closing a tab appears when the mouse is over it.
+   - **Run** processes the current tab, and **Run all tabs** processes all of them in sequence. **Export all stacks** saves the results of every tab to one folder.
+2. **Add images:** drag files or a folder onto the window, or click "Add…". Supported: RAW (Sony ARW, as well as NEF, CR2/CR3, RAF, DNG and more), JPEG, TIFF and PNG. All images in a stack must be the same type.
+3. **Choose methods** and click **Run**. A live preview is shown while it runs: the current image with its sharpest areas highlighted in green, the depth map as it is built, and the stack so far. Start with "Processing size 25%" to test settings quickly, then run at 100%.
+   - **Local alignment** (optional) fixes small distortions and movements that differ across the image, such as handheld shooting or a live subject that moves slightly. It is not needed for a steady stack on a tripod or rail.
+4. **Compare** the results, the depth map and the source images with the "Show" box.
+5. **Retouch manually:** turn on "Brush mode" (key B). The view splits in two: the stack you're editing on the left, and the source image for the brush on the right. Zoom, panning and the brush circle are synced between both sides, and you can paint on either one.
    - Next to the cursor you see the number of the image that area was taken from (for example #7).
    - **Choosing the source:** click a file in the file list, use **↑ / ↓**, or **Ctrl+click** an area to pick the image where it is sharpest automatically.
    - Set the brush size with the slider, the **− / +** buttons (hold to change faster) or the **[ / ]** keys.
    - You can use another result as the source, for example fix B with pieces from C.
    - **Ctrl+Z / Ctrl+Y** undo and redo. Right-drag pans, and the mouse wheel zooms.
-5. **Export** (Ctrl+E) the result currently shown.
+6. **Export** (Ctrl+E) the result currently shown. The file name includes the first and last image and the number of images, for example `DSC00001-DSC00019_19img_C.jpg`.
 
 **Language:** choose English or Hebrew in the "Language" menu. All settings, including brush size, hardness and opacity, are kept between sessions.
 
@@ -65,6 +71,7 @@ In most cases, run B and C, pick one as the base and retouch it using the other.
 - `fs_io.py`: reading and writing (RAW, JPEG, TIFF, DNG).
 - `retouch.py`: the brush and undo/redo.
 - `app.py`: the user interface.
+- `stacks.py`: splitting files into stacks by capture time.
 - `i18n.py`: English and Hebrew interface strings.
 - `theme.py`: styling (colors and style).
 - `icon.ico`, `icon.png`: the icon.
